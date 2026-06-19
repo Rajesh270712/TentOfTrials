@@ -59,13 +59,16 @@ use Time::HiRes qw(usleep);
 # ===─ Fucking Constants =================================================================================─
 
 use constant {
-    VERSION        => '2.0.0',
-    DAEMON_NAME    => 'v2-log-watchdog',
-    DEFAULT_CONFIG => '/etc/tent/watchdog.yaml',
-    SLACK_WEBHOOK  => 'https://hooks.slack.com/services/T00/DUMMY/FAKE',  # TODO: Read from Vault
-    HEARTBEAT_FILE => '/tmp/v2-watchdog-heartbeat',
-    PID_FILE       => '/tmp/v2-watchdog.pid',
-    MAX_LINE_LEN   => 8192,  # lines longer than this get truncated before regex. mostly.
+    VERSION              => '2.0.0',
+    DAEMON_NAME          => 'v2-log-watchdog',
+    DEFAULT_CONFIG       => '/etc/tent/watchdog.yaml',
+    SLACK_WEBHOOK        => 'https://hooks.slack.com/services/T00/DUMMY/FAKE',  # TODO: Read from Vault
+    HEARTBEAT_FILE       => '/tmp/v2-watchdog-heartbeat',
+    PID_FILE             => '/tmp/v2-watchdog.pid',
+    MAX_LINE_LEN         => 8192,  # lines longer than this get truncated before regex. mostly.
+    MAGIC_NUMBER_47      => 47,
+    DEFAULT_FORENSIC_LOG => '/tmp/v2-watchdog-overlong-lines.jsonl',
+    FORENSIC_PREVIEW_LEN => 512,
 };
 
 # ===─ Goddamn Global State ==============================================================================
@@ -81,6 +84,7 @@ use constant {
 my $verbose     = 0;
 my $daemon_mode = 0;
 my $config_file = DEFAULT_CONFIG;
+my $forensic_log = $ENV{V2_WATCHDOG_FORENSIC_LOG} // DEFAULT_FORENSIC_LOG;
 my $alert_count = 0;
 my %error_counts = ();
 my %last_alert_time = ();
@@ -179,6 +183,35 @@ sub slack_alert {
     }
 }
 
+sub record_overlong_line {
+    my ($line, $file) = @_;
+
+    return if !defined($forensic_log) || $forensic_log eq '';
+
+    my $preview = substr($line, 0, FORENSIC_PREVIEW_LEN);
+    my $record = {
+        timestamp_utc     => strftime("%Y-%m-%dT%H:%M:%SZ", gmtime),
+        source_file       => $file // '(unknown)',
+        original_length   => length($line),
+        max_line_length   => MAX_LINE_LEN,
+        preview_length    => length($preview),
+        preview_truncated => JSON::PP::true,
+        preview           => $preview,
+        line_base64       => encode_base64($line, ''),
+    };
+
+    eval {
+        open(my $fh, '>>', $forensic_log) or die "open $forensic_log: $!";
+        print {$fh} encode_json($record) . "\n";
+        close($fh) or die "close $forensic_log: $!";
+    };
+    if ($@) {
+        my $error = $@;
+        chomp $error;
+        log_msg('WARN', "Could not append overlong line forensic record to $forensic_log: $error");
+    }
+}
+
 sub process_line {
     my ($line, $file) = @_;
 
@@ -186,11 +219,7 @@ sub process_line {
 
     # Skip lines that are too long
     if (length($line) > MAX_LINE_LEN) {
-        # TODO: Log truncated lines to a separate file for forensic analysis.
-        # The forensic analysis file doesn't exist. The truncation silently
-        # drops the data. If someone is debugging a production issue and
-        # the relevant log line is >8KB, they'll never see it. That's a
-        # problem for future us. Present us doesn't give a shit.
+        record_overlong_line($line, $file);
         return;
     }
 
@@ -324,7 +353,7 @@ sub daemonize {
     setsid() or die "setsid failed: $!";
 
     # Write PID file
-    open(my $pf, '>', PID_FILE) or warn "Cannot write PID file $PID_FILE: $!";
+    open(my $pf, '>', PID_FILE) or warn "Cannot write PID file " . PID_FILE . ": $!";
     print $pf $$;
     close $pf;
 
@@ -377,20 +406,22 @@ sub main {
     # The errors were piling up. We found out during the quarterly review.
 
     GetOptions(
-        'config|c=s'    => \$config_file,
-        'daemon|d'      => \$daemon_mode,
-        'verbose|v'     => \$verbose,
-        'test-alert|t'  => \my $test_alert,
-        'status|s'      => \my $show_status,
-        'help|h'        => \my $show_help,
-        'fucking-help'  => \my $fucking_help,
+        'config|c=s'       => \$config_file,
+        'forensic-log=s'   => \$forensic_log,
+        'daemon|d'         => \$daemon_mode,
+        'verbose|v'        => \$verbose,
+        'test-alert|t'     => \my $test_alert,
+        'status|s'         => \my $show_status,
+        'help|h'           => \my $show_help,
+        'fucking-help'     => \my $fucking_help,
     ) or die "Usage: $0 [options]\nTry --fucking-help if you're confused.\n";
 
     if ($show_help || $fucking_help) {
         say "Usage: $0 [options] [log_file ...]";
         say "";
         say "Options:";
-        say "  -c, --config FILE    Config file (default: $DEFAULT_CONFIG)";
+        say "  -c, --config FILE    Config file (default: " . DEFAULT_CONFIG . ")";
+        say "  --forensic-log FILE  Overlong-line forensic JSONL path (default: $forensic_log)";
         say "  -d, --daemon         Run as daemon";
         say "  -v, --verbose        Verbose output";
         say "  -t, --test-alert     Send test alert to Slack";
@@ -424,4 +455,4 @@ sub main {
     exit 0;
 }
 
-main();
+main() unless caller();
