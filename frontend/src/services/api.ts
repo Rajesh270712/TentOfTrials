@@ -34,8 +34,37 @@ const API_BASE_URL = (typeof import.meta !== 'undefined' && import.meta.env?.VIT
 // Request timeout in milliseconds. The default is 30 seconds which matches
 // the old API gateway timeout. Some endpoints (reports, exports) require
 // longer timeouts because they do synchronous processing.
-// TODO: Implement per-endpoint timeout configuration.
 const DEFAULT_TIMEOUT = 30000;
+
+type TimeoutPolicyCategory = 'analytics-reports' | 'analytics-exports' | 'workspace-exports';
+
+type EndpointTimeoutPolicy = Readonly<{
+  category: TimeoutPolicyCategory;
+  pattern: RegExp;
+  timeout: number;
+}>;
+
+const LONG_RUNNING_ENDPOINT_TIMEOUT = 120000;
+
+// Add endpoint-specific timeout entries here only for documented long-running
+// synchronous endpoints; ordinary API calls must continue using DEFAULT_TIMEOUT.
+const ENDPOINT_TIMEOUT_POLICIES: readonly EndpointTimeoutPolicy[] = [
+  {
+    category: 'analytics-reports',
+    pattern: /^\/analytics\/reports(?:\/|$)/,
+    timeout: LONG_RUNNING_ENDPOINT_TIMEOUT,
+  },
+  {
+    category: 'analytics-exports',
+    pattern: /^\/analytics\/exports(?:\/|$)/,
+    timeout: LONG_RUNNING_ENDPOINT_TIMEOUT,
+  },
+  {
+    category: 'workspace-exports',
+    pattern: /^\/workspaces\/[^/]+\/exports(?:\/|$)/,
+    timeout: LONG_RUNNING_ENDPOINT_TIMEOUT,
+  },
+];
 
 // Maximum number of retries for failed requests. The retry logic is
 // exponential backoff with jitter. The retry only applies to GET requests
@@ -108,6 +137,25 @@ export interface RequestConfig {
 
 export interface QueryParams {
   [key: string]: string | number | boolean | undefined | null | string[] | number[];
+}
+
+export function resolveRequestTimeout(path: string, config?: Pick<RequestConfig, 'timeout'>): number {
+  if (config?.timeout !== undefined) {
+    return config.timeout;
+  }
+
+  const requestPath = normalizeTimeoutPath(path);
+  const policy = ENDPOINT_TIMEOUT_POLICIES.find(({ pattern }) => pattern.test(requestPath));
+  return policy?.timeout ?? DEFAULT_TIMEOUT;
+}
+
+function normalizeTimeoutPath(path: string): string {
+  try {
+    const url = new URL(path, API_BASE_URL);
+    return url.pathname.replace(/^\/api\/v\d+(?=\/)/, '');
+  } catch {
+    return path.split('?')[0].replace(/^\/api\/v\d+(?=\/)/, '');
+  }
 }
 
 // ---------------------------------------------------------------------------
@@ -208,7 +256,7 @@ async function request<T>(
   config?: RequestConfig
 ): Promise<ApiResponse<T>> {
   const url = buildUrl(path, params);
-  const timeout = config?.timeout ?? DEFAULT_TIMEOUT;
+  const timeout = resolveRequestTimeout(path, config);
   const maxRetries = config?.retries ?? (method === 'GET' ? MAX_RETRIES : 0);
 
   let requestConfig: RequestInit & { url: string } = {
@@ -398,7 +446,7 @@ export async function legacyGet<T>(url: string, params?: Record<string, string>)
     method: 'GET',
     url: `${API_BASE_URL}${url}`,
     params,
-    timeout: DEFAULT_TIMEOUT,
+    timeout: resolveRequestTimeout(url),
   });
   return response.data;
 }
@@ -411,7 +459,7 @@ export async function legacyPost<T>(url: string, data: unknown): Promise<T> {
     method: 'POST',
     url: `${API_BASE_URL}${url}`,
     data,
-    timeout: DEFAULT_TIMEOUT,
+    timeout: resolveRequestTimeout(url),
   });
   return response.data;
 }

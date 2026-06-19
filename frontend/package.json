@@ -6,6 +6,7 @@
   "scripts": {
     "dev": "vite",
     "build": "tsc -b && vite build",
+    "test:api-timeouts": "node scripts/check-api-timeout-policy.mjs",
     "preview": "vite preview"
   },
   "dependencies": {
